@@ -1,7 +1,7 @@
 ---
 name: bmi160
 description: Driver for BMI160 ultra-small, low power, low noise 16 bit IMU
-version: 1.1.1
+version: 1.1.2
 groups:
   - imu
 code_owners:
@@ -9,7 +9,6 @@ code_owners:
 depends:
   - i2cdev
   - log
-  - esp_idf_lib_helpers
 thread_safe: yes
 license: ISC
 copyrights:
