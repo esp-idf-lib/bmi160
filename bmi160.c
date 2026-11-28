@@ -19,7 +19,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_log.h>
-#include <esp_idf_lib_helpers.h>
 #include <esp_err.h>
 #include <string.h>
 #include <math.h>
@@ -45,6 +44,8 @@ static const char *TAG = "bmi160";
         } \
     } while (0)
 
+static esp_err_t is_acc_range_valid(bmi160_acc_range_t range);
+static esp_err_t is_gyr_range_valid(bmi160_gyr_range_t range);
 static esp_err_t is_acc_odr_fits_mode(bmi160_acc_odr_t odr, bmi160_pmu_acc_mode_t mode, bmi160_acc_lp_avg_t avg);
 static esp_err_t is_gyr_mode_valid(bmi160_pmu_gyr_mode_t mode);
 static esp_err_t is_acc_mode_valid(bmi160_pmu_acc_mode_t mode);
@@ -129,9 +130,7 @@ esp_err_t bmi160_init(bmi160_t *dev, uint8_t addr, i2c_port_t port, gpio_num_t s
     dev->i2c_dev.addr = addr;
     dev->i2c_dev.cfg.sda_io_num = sda_gpio;
     dev->i2c_dev.cfg.scl_io_num = scl_gpio;
-#if HELPER_TARGET_IS_ESP32
     dev->i2c_dev.cfg.master.clk_speed = I2C_FREQ_HZ;
-#endif
     memset(&dev->aBias, 0, sizeof(dev->aBias));
     memset(&dev->gBias, 0, sizeof(dev->gBias));
 
@@ -265,12 +264,28 @@ esp_err_t bmi160_calibrate(bmi160_t *dev)
     CHECK_ARG(dev);
     I2C_DEV_TAKE_MUTEX(&dev->i2c_dev);
     //calibrate accelerometer and gyroscope to calculate bias from 64 readings in 20 ms period
+    //the readings are corrected by the current bias, so drop it first, otherwise a repeated
+    //calibration averages the residues and shifts the output again; the old values come back
+    //if a reading fails
+    float aOld[3], gOld[3];
+    memcpy(aOld, dev->aBias, sizeof(aOld));
+    memcpy(gOld, dev->gBias, sizeof(gOld));
+    memset(dev->aBias, 0, sizeof(dev->aBias));
+    memset(dev->gBias, 0, sizeof(dev->gBias));
 
     bmi160_result_t result;
     float accX = 0, accY = 0, accZ = 0, gyroX = 0, gyroY = 0, gyroZ = 0;
     for (int i = 0; i < 64; i++)
     {
-        I2C_DEV_CHECK_LOGE(&dev->i2c_dev, bmi160_read_data_internal(dev, &result), "Calibrate read_data failed");
+        esp_err_t err = bmi160_read_data_internal(dev, &result);
+        if (err != ESP_OK)
+        {
+            memcpy(dev->aBias, aOld, sizeof(aOld));
+            memcpy(dev->gBias, gOld, sizeof(gOld));
+            I2C_DEV_GIVE_MUTEX(&dev->i2c_dev);
+            ESP_LOGE(TAG, "Calibrate read_data failed: %s", esp_err_to_name(err));
+            return err;
+        }
         accX += result.accX;
         accY += result.accY;
         accZ += result.accZ;
@@ -410,6 +425,10 @@ esp_err_t bmi160_self_test(bmi160_t *dev)
         ESP_LOGE(TAG, "Gyroscope failed self test");
         ret = ESP_FAIL;
     }
+
+    //leave the chip reset, the caller has to start it again
+    I2C_DEV_CHECK_LOGE(&dev->i2c_dev, bmi160_reset(dev), " Reset fail");
+
     I2C_DEV_GIVE_MUTEX(&dev->i2c_dev);
 
     return ret;
@@ -887,8 +906,41 @@ static esp_err_t bmi160_read_data_internal(bmi160_t *dev, bmi160_result_t *resul
  *
  * @return esp_err_t ESP_OK if the configuration is valid, or an error code if it is invalid
  */
+static esp_err_t is_acc_range_valid(bmi160_acc_range_t range)
+{
+    switch (range)
+    {
+        case BMI160_ACC_RANGE_2G:
+        case BMI160_ACC_RANGE_4G:
+        case BMI160_ACC_RANGE_8G:
+        case BMI160_ACC_RANGE_16G:
+            return ESP_OK;
+        default:
+            ESP_LOGD(TAG, "Invalid accelerometer range");
+            return ESP_FAIL;
+    }
+}
+
+static esp_err_t is_gyr_range_valid(bmi160_gyr_range_t range)
+{
+    switch (range)
+    {
+        case BMI160_GYR_RANGE_2000DPS:
+        case BMI160_GYR_RANGE_1000DPS:
+        case BMI160_GYR_RANGE_500DPS:
+        case BMI160_GYR_RANGE_250DPS:
+        case BMI160_GYR_RANGE_125DPS:
+            return ESP_OK;
+        default:
+            ESP_LOGD(TAG, "Invalid gyroscope range");
+            return ESP_FAIL;
+    }
+}
+
 static esp_err_t is_conf_valid(const bmi160_conf_t* const conf)
 {
+    CHECK(is_acc_range_valid(conf->accRange));
+    CHECK(is_gyr_range_valid(conf->gyrRange));
     CHECK(is_acc_mode_valid(conf->accMode));
     CHECK(is_gyr_mode_valid(conf->gyrMode));
     CHECK(is_acc_odr_fits_mode(conf->accOdr, conf->accMode, conf->accAvg));
